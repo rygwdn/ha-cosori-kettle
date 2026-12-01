@@ -16,6 +16,7 @@ from bleak.exc import BleakError
 from .exceptions import ProtocolError
 from .protocol import (
     ACK_HEADER_TYPE,
+    CMD_SET_MAINTAIN_HOLD,
     CMD_CTRL,
     CMD_DELAYED_START,
     CMD_HELLO,
@@ -29,11 +30,19 @@ from .protocol import (
     CMD_TYPE_40,
     CMD_TYPE_A3,
     CMD_TYPE_D1,
+    CMD_SET_SOUND,
+    CMD_TYPE_A0,
     COMMANDS_WITH_STATUS,
     Frame,
     MAX_TEMP_F,
     MESSAGE_HEADER_TYPE,
     MIN_TEMP_F,
+    MODE_BOIL,
+    MODE_COFFEE,
+    MODE_GREEN_TEA,
+    MODE_HEAT,
+    MODE_MY_TEMP,
+    MODE_OOLONG,
     build_packet,
     parse_frames,
     split_into_packets,
@@ -333,10 +342,10 @@ class CosoriKettleBLEClient:
                 cmd_hex = f"{frame.payload[1]:02x}"
 
             _LOGGER.error(
-                "Timeout waiting for ACK (seq=%02x, cmd=0x%s, payload=%s)",
+                "Timeout waiting for ACK (seq=%02x, cmd=0x%s, payload_length=%d)",
                 frame.seq,
                 cmd_hex,
-                frame.payload.hex() if len(frame.payload) > 0 else "empty",
+                len(frame.payload),
             )
             raise
 
@@ -344,7 +353,7 @@ class CosoriKettleBLEClient:
         """Send a frame to the device.
 
         Args:
-            frame: Frame to send
+            frame: Frame to send (sequence assigned by this method)
             wait_for_ack: Whether to wait for ACK response
 
         Returns:
@@ -355,10 +364,20 @@ class CosoriKettleBLEClient:
             asyncio.TimeoutError: If ACK timeout
             ValueError: If ACK validation fails
         """
-        if not self.is_connected:
-            raise RuntimeError("Not connected to device")
-
         async with self._lock:
+            if not self.is_connected:
+                raise RuntimeError("Not connected to device")
+
+            # Allocate under the send lock. Consume the sequence even if the
+            # write fails or the ACK never arrives; a late ACK must not match
+            # the immediately following command.
+            frame = Frame(
+                frame_type=frame.frame_type,
+                seq=self._tx_seq,
+                payload=frame.payload,
+            )
+            self._tx_seq = (self._tx_seq + 1) & 0xFF
+
             # Build packet
             packet = build_packet(frame)
 
@@ -372,7 +391,12 @@ class CosoriKettleBLEClient:
                 # Send packet in chunks
                 packets = split_into_packets(packet)
                 for pkt in packets:
-                    _LOGGER.debug("Sending packet: %s", pkt.hex())
+                    if len(frame.payload) >= 2 and frame.payload[1] in (CMD_REGISTER, CMD_HELLO):
+                        _LOGGER.debug(
+                            "Sending authentication packet (redacted)"
+                        )
+                    else:
+                        _LOGGER.debug("Sending packet: %s", pkt.hex())
                     await self._client.write_gatt_char(CHAR_TX_UUID, pkt, response=True)
 
                 # Wait for and validate ACK if needed
@@ -413,9 +437,8 @@ class CosoriKettleBLEClient:
         hex_key = self._registration_key.hex()
         payload[4:] = hex_key.encode("ascii")
 
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=bytes(payload))
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=bytes(payload))
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_hello(self, wait_for_ack: bool = True) -> bytes | None:
@@ -445,9 +468,8 @@ class CosoriKettleBLEClient:
         hex_key = self._registration_key.hex()
         payload[4:] = hex_key.encode("ascii")
 
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=bytes(payload))
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=bytes(payload))
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_status_request(self, wait_for_ack: bool = True) -> bytes | None:
@@ -462,10 +484,11 @@ class CosoriKettleBLEClient:
         Raises:
             RuntimeError: If not connected
         """
+
+
         payload = bytes([self._protocol_version, CMD_POLL, CMD_TYPE_40, 0x00])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=payload)
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_compact_status_request(self, wait_for_ack: bool = True) -> bytes | None:
@@ -481,9 +504,8 @@ class CosoriKettleBLEClient:
             RuntimeError: If not connected
         """
         payload = bytes([self._protocol_version, CMD_CTRL, CMD_TYPE_40, 0x00])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=payload)
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_set_my_temp(self, temp_f: int, wait_for_ack: bool = True) -> bytes | None:
@@ -502,9 +524,8 @@ class CosoriKettleBLEClient:
         # Clamp to valid range
         temp_f = max(MIN_TEMP_F, min(MAX_TEMP_F, temp_f))
         payload = bytes([self._protocol_version, CMD_SET_MY_TEMP, CMD_TYPE_A3, 0x00, temp_f])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=payload)
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_set_baby_formula(self, enabled: bool, wait_for_ack: bool = True) -> bytes | None:
@@ -521,9 +542,96 @@ class CosoriKettleBLEClient:
             RuntimeError: If not connected
         """
         payload = bytes([self._protocol_version, CMD_SET_BABY_FORMULA, CMD_TYPE_A3, 0x00, 0x01 if enabled else 0x00])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=payload)
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
+        return result
+    async def send_set_maintain_hold(
+        self, enabled: bool
+    ) -> bytes | None:
+        """Configure Maintain Hold Temp."""
+        if self._protocol_version != 0x01:
+            raise ValueError("Maintain Hold requires protocol V1")
+
+        payload = bytes([
+            self._protocol_version,
+            CMD_SET_MAINTAIN_HOLD,
+            CMD_TYPE_A3,
+            0x00,
+            0x01 if enabled else 0x00,
+        ])
+
+        frame = Frame(
+            frame_type=MESSAGE_HEADER_TYPE,
+            seq=0,
+            payload=payload,
+        )
+
+        result = await self.send_frame(frame, True)
+
+        if result is None or result[:4] != payload[:4]:
+            raise ValueError("Invalid Maintain Hold acknowledgement")
+
+        return result
+    async def send_set_sound(
+        self, enabled: bool
+    ) -> bytes | None:
+        """Enable or disable kettle sounds."""
+        if self._protocol_version != 0x01:
+            raise ValueError("Sound control requires protocol V1")
+
+        payload = bytes([
+            self._protocol_version,
+            CMD_SET_SOUND,
+            CMD_TYPE_A0,
+            0x00,
+            0x01 if enabled else 0x00,
+        ])
+        frame = Frame(
+            frame_type=MESSAGE_HEADER_TYPE,
+            seq=0,
+            payload=payload,
+        )
+        result = await self.send_frame(frame, True)
+        if result is None or result[:4] != payload[:4]:
+            raise ValueError("Invalid sound acknowledgement")
+        return result
+
+    async def send_set_always_hold(
+        self, enabled: bool, seconds: int
+    ) -> bytes | None:
+        """Configure persistent Always Hold Temp."""
+        if self._protocol_version != 0x01:
+            raise ValueError("Always Hold requires protocol V1")
+
+        if enabled and (
+            type(seconds) is not int or not 300 <= seconds <= 3600
+        ):
+            raise ValueError("Always Hold duration must be 300–3600 seconds")
+
+        duration = seconds if enabled else 0
+
+        payload = bytes([
+            self._protocol_version,
+            CMD_SET_HOLD_TIME,
+            CMD_TYPE_A3,
+            0x00,
+            0x01,
+            0x01 if enabled else 0x00,
+            duration & 0xFF,
+            (duration >> 8) & 0xFF,
+        ])
+
+        frame = Frame(
+            frame_type=MESSAGE_HEADER_TYPE,
+            seq=0,
+            payload=payload,
+        )
+
+        result = await self.send_frame(frame, True)
+
+        if result is None or result[:4] != payload[:4]:
+            raise ValueError("Invalid Always Hold acknowledgement")
+
         return result
 
     async def send_set_hold_time(self, seconds: int, wait_for_ack: bool = True) -> bytes | None:
@@ -549,28 +657,31 @@ class CosoriKettleBLEClient:
             seconds & 0xFF,
             (seconds >> 8) & 0xFF,
         ])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=payload)
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_set_mode(
-        self, mode: int, temp_f: int, hold_time_seconds: int, wait_for_ack: bool = True
+        self, mode: int, temp_f: int, hold_time_seconds: int,
+        wait_for_ack: bool = True
     ) -> bytes | None:
-        """Send set mode packet.
+        """Send set mode packet."""
+        supported_modes = (
+            MODE_BOIL, MODE_COFFEE, MODE_GREEN_TEA, MODE_MY_TEMP, MODE_OOLONG
+        )
+        if self._protocol_version == 0x00:
+            supported_modes += (MODE_HEAT,)
+        if type(mode) is not int or mode not in supported_modes:
+            raise ValueError("Unsupported kettle heating mode")
+        if type(temp_f) is not int or not MIN_TEMP_F <= temp_f <= MAX_TEMP_F:
+            raise ValueError("Kettle target temperature must be 104–212°F")
+        if type(hold_time_seconds) is not int or not 0 <= hold_time_seconds <= 3600:
+            raise ValueError("Hold time must be between 0 and 3600 seconds")
 
-        Args:
-            mode: Heating mode (MODE_BOIL, MODE_HEAT, MODE_GREEN_TEA, etc.)
-            temp_f: Target temperature in Fahrenheit
-            hold_time_seconds: Duration to hold temperature (seconds)
-            wait_for_ack: Whether to wait for ACK response
+        hold_bytes = hold_time_seconds.to_bytes(
+            2, "little" if self._protocol_version == 0x01 else "big"
+        )
 
-        Returns:
-            ACK payload if waiting for ACK, None otherwise
-
-        Raises:
-            RuntimeError: If not connected
-        """
         payload = bytes([
             self._protocol_version,
             CMD_SET_MODE,
@@ -579,40 +690,34 @@ class CosoriKettleBLEClient:
             mode,
             temp_f,
             0x01 if hold_time_seconds > 0 else 0x00,
-            (hold_time_seconds >> 8) & 0xFF,
-            hold_time_seconds & 0xFF,
+            hold_bytes[0],
+            hold_bytes[1],
         ])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(
+            frame_type=MESSAGE_HEADER_TYPE,
+            seq=0,
+            payload=payload,
+        )
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_delayed_start(
-        self, delay_minutes: int, mode: int, temp_f: int, hold_time_seconds: int, wait_for_ack: bool = True
+        self, delay_minutes: int, mode: int, temp_f: int,
+        hold_time_seconds: int, wait_for_ack: bool = True
     ) -> bytes | None:
         """Send delayed start packet.
 
         Args:
-            delay_minutes: Delay in minutes before starting (0-1440 minutes, max 24 hours)
-            mode: Heating mode (MODE_BOIL, MODE_HEAT, MODE_GREEN_TEA, etc.)
+            delay_minutes: Delay in minutes before starting (0-1440 minutes)
+            mode: Heating mode
             temp_f: Target temperature in Fahrenheit
-            hold_time_seconds: Duration to hold temperature after reaching target (seconds)
+            hold_time_seconds: Duration to hold temperature (seconds)
             wait_for_ack: Whether to wait for ACK response
-
-        Returns:
-            ACK payload if waiting for ACK, None otherwise
-
-        Raises:
-            RuntimeError: If not connected
-            ValueError: If delay_minutes is out of range
         """
         if delay_minutes < 0 or delay_minutes > 1440:
             raise ValueError("Delay must be between 0 and 1440 minutes")
 
-        # Convert minutes to seconds for protocol (protocol expects seconds as 2-byte BE)
         delay_seconds = delay_minutes * 60
-
-        # Protocol format: delay (2B BE), mode (2B BE), hold_enable (1B), hold_time (2B BE)
         delay_hi = (delay_seconds >> 8) & 0xFF
         delay_lo = delay_seconds & 0xFF
         mode_hi = (mode >> 8) & 0xFF
@@ -631,9 +736,8 @@ class CosoriKettleBLEClient:
             (hold_time_seconds >> 8) & 0xFF,
             hold_time_seconds & 0xFF,
         ])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=payload)
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result
 
     async def send_stop(self, wait_for_ack: bool = True) -> bytes | None:
@@ -649,7 +753,6 @@ class CosoriKettleBLEClient:
             RuntimeError: If not connected
         """
         payload = bytes([self._protocol_version, CMD_STOP, CMD_TYPE_A3, 0x00])
-        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=self._tx_seq, payload=payload)
+        frame = Frame(frame_type=MESSAGE_HEADER_TYPE, seq=0, payload=payload)
         result = await self.send_frame(frame, wait_for_ack)
-        self._tx_seq = (self._tx_seq + 1) & 0xFF
         return result

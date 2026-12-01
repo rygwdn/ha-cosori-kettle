@@ -7,7 +7,6 @@ parsing, checksum validation, and status decoding.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 # Protocol constants
 FRAME_MAGIC = 0xA5
@@ -30,6 +29,8 @@ CMD_SET_HOLD_TIME = 0xF2
 CMD_SET_MY_TEMP = 0xF3
 CMD_STOP = 0xF4
 CMD_SET_BABY_FORMULA = 0xF5
+CMD_SET_MAINTAIN_HOLD = 0xF6
+CMD_SET_SOUND = 0x12
 
 COMMANDS_WITH_STATUS = [
     CMD_REGISTER,
@@ -40,12 +41,15 @@ COMMANDS_WITH_STATUS = [
     CMD_SET_MY_TEMP,
     CMD_STOP,
     CMD_SET_BABY_FORMULA,
+    CMD_SET_MAINTAIN_HOLD,
+    CMD_SET_SOUND,
 ]
 
 # Command types
 CMD_TYPE_D1 = 0xD1
 CMD_TYPE_A3 = 0xA3
 CMD_TYPE_40 = 0x40
+CMD_TYPE_A0 = 0xA0
 
 # Temperature limits (Fahrenheit)
 MIN_TEMP_F = 104
@@ -100,6 +104,10 @@ class ExtendedStatus:
     on_base: bool
     baby_formula_enabled: bool
     valid: bool = False
+    maintain_hold_enabled: bool | None = None
+    sound_enabled: bool | None = None
+    always_hold_enabled: bool | None = None
+    always_hold_duration: int | None = None
 
 
 @dataclass
@@ -284,6 +292,26 @@ def parse_extended_status(payload: bytes) -> ExtendedStatus:
         remaining_hold_time=(payload[13] << 8) | payload[12],
         on_base=payload[14] == 0x00,
         baby_formula_enabled=payload[26] == 0x01,
+        maintain_hold_enabled=(
+            payload[27] == 0x01
+            if payload[0] == 0x01 and payload[27] in (0x00, 0x01)
+            else None
+        ),
+        sound_enabled=(
+            payload[28] == 0x01
+            if payload[0] == 0x01 and payload[28] in (0x00, 0x01)
+            else None
+        ),
+        always_hold_enabled=(
+            payload[23] == 0x01
+            if payload[0] == 0x01 and payload[23] in (0x00, 0x01)
+            else None
+        ),
+        always_hold_duration=(
+            int.from_bytes(payload[24:26], "little")
+            if payload[0] == 0x01
+            else None
+        ),
         valid=True,
     )
 

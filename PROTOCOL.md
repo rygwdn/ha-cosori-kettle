@@ -193,11 +193,18 @@ A5 12 [seq] [len_lo] [len_hi] [checksum] [payload: 29 bytes]
 | 6 | Setpoint | Target temperature (°F) | 104-212 |
 | 7 | Temperature | Current water temperature (°F) | 40-230 |
 | 8 | MyTemp | Custom temperature setting | 104-212 |
-| 9-13 | Padding | Unknown/reserved | - |
+| 9 | Unknown | Not established | - |
+| 10-11 | Session hold duration | Configured seconds (little-endian) | 0-65535 encoded |
+| 12-13 | Remaining hold time | Remaining seconds (little-endian) | 0-65535 encoded |
 | **14** | **On-Base** | **Kettle placement** | **`0x00`=on-base, `0x01`=off-base** |
-| 15-16 | Hold Time | Remaining hold time (seconds, big-endian) | 0-65535 |
-| 17-27 | Padding | Unknown/reserved | - |
-| 28 | Baby Mode | Baby formula mode | `0x01`=enabled, `0x00`=disabled |
+| 15-22 | Other fields | Not reverified in this update | - |
+| 23 | Always Hold enabled | V1 persistent hold flag | `0x01`=enabled, `0x00`=disabled |
+| 24-25 | Always Hold duration | V1 persistent default seconds (little-endian) | 0 when disabled; enabled writes validated at 300–3600 |
+| 26 | Baby Mode | Baby formula mode | `0x01`=enabled, `0x00`=disabled |
+| 27 | Maintain Hold enabled | V1 resume-hold flag | `0x01`=enabled, `0x00`=disabled |
+| 28 | Sound enabled | V1 audible notifications | `0x01`=enabled, `0x00`=disabled |
+
+The new V1 field mappings were tested on CS108-NK hardware 1.0.00 / firmware R0007V0012. They are not established for V0. The parser treats unrecognized V1 Boolean values for the new flags as unknown, not false.
 
 **Important:** The on-base detection byte is at **offset 14** of the payload.
 
@@ -414,7 +421,7 @@ RX: a5:12:26:1d:00:02:01:40:40:00:00:00:d4:5c:8c:00:00:00:00:00:00:00:00:3c:69:0
 ### Sequence Numbers
 
 - Maintain separate sequence counters for TX and RX
-- Increment after each packet sent/received
+- Allocate and advance the TX sequence inside the serialized send operation; consume it even when a write or ACK wait fails, to reduce the risk of late ACKs matching a later command
 - Sequence numbers wrap from 0xFF to 0x00
 - Can be used to detect missed packets or verify packet order
 
@@ -501,24 +508,27 @@ Use previously registered key to reconnect.
 ### Heating Commands
 
 #### Start Heating
-**Command:** `01F0A300` + mode (2B BE) + hold_enable (1B) + hold_time (2B BE)
+**Command:** `01F0A300` + mode (1B) + target temperature in °F (1B) + hold_enable (1B) + hold_time (2B LE)
 
 **Modes:**
-- `0100`: Green Tea (180°F / 82°C)
-- `0200`: Oolong (195°F / 91°C)
-- `0300`: Coffee (205°F / 96°C)
-- `0400`: Boil (212°F / 100°C)
-- `0500`: MyBrew (custom temperature)
+- `01`: Green Tea (180°F / 82°C)
+- `02`: Oolong (195°F / 91°C)
+- `03`: Coffee (205°F / 96°C)
+- `04`: Boil (212°F / 100°C)
+- `05`: MyBrew (custom temperature)
 
-**Hold time range:** 0 minutes to 60 minutes (0-3600 seconds, big-endian)
+**Hold time range:** 0–3600 seconds in the current client. V1 uses little-endian hold seconds; the existing V0 big-endian encoding is preserved but has not been retested on hardware.
 
-**Examples:**
+**Examples (illustrative frame headers):**
 ```
-Start coffee, no hold:     A5 22 xx 09 00 [cs] 01 F0 A3 00 03 00 00 00 00
-Start boil, hold 35 min:   A5 22 xx 09 00 [cs] 01 F0 A3 00 04 00 01 08 34
+Start coffee, no hold:     A5 22 xx 09 00 [cs] 01 F0 A3 00 03 CD 00 00 00
+Start boil, hold 35 min:   A5 22 xx 09 00 [cs] 01 F0 A3 00 04 D4 01 34 08
 ```
 
 #### Delayed Start
+
+The following is the inherited command description, not reverified on the tested firmware. The standalone method currently accepts durations that can overflow its 16-bit field and does not use its temperature argument. This update does not expose native delayed start in Home Assistant; use an automation instead. Further captures are needed to establish the units, field layout and supported range.
+
 **Command:** `01F1A300` + delay (2B BE) + mode (2B BE) + hold_enable (1B) + hold_time (2B BE)
 
 **Delay range:** 0 minutes to 12 hours (0-43200 seconds, big-endian)
@@ -558,6 +568,32 @@ Enable:  A5 22 25 05 00 [cs] 01 F5 A3 00 01
 Disable: A5 22 1D 05 00 [cs] 01 F5 A3 00 00
 ```
 
+#### Set Session Keep Warm / Persistent Always Hold (V1)
+
+**Command:** `01 F2 A3 00 [selector] [enabled] [seconds_lo] [seconds_hi]`
+
+- Selector `00`: session Keep Warm duration; independent of the persistent default.
+- Selector `01`: persistent Always Hold setting for future heating starts.
+- Enabled `01` or disabled `00`; disabling Always Hold writes zero seconds.
+- Duration is little-endian seconds. The persistent enabled duration is validated at 300–3600 seconds; the full session duration range is not established.
+
+Examples (payload only):
+```
+Session hold 15 min:      01 F2 A3 00 00 01 84 03
+Always Hold 30 min:       01 F2 A3 00 01 01 08 07
+Disable Always Hold:      01 F2 A3 00 01 00 00 00
+```
+
+Observed ACK prefix: `01 F2 A3 00`. Do not interpret it as an echoed selector or duration; read extended status to verify the setting. Disabling Always Hold clears its reported duration; HA separately remembers the last valid duration.
+
+#### Set Maintain Hold Temp (V1)
+
+**Command:** `01 F6 A3 00 [enabled]`, where `00` disables and `01` enables. Observed ACK prefix: `01 F6 A3 00`. On the tested kettle, this setting permits resumption of a hold cycle after a brief lift from the base (within 60 seconds).
+
+#### Set Kettle Sounds (V1)
+
+**Command:** `01 12 A0 00 [enabled]`, where `00` disables and `01` enables. Observed ACK prefix: `01 12 A0 00`. Extended status offset 28 reports the setting.
+
 ### Completion Notifications
 
 **Command:** `01F7A300` + status (1B)
@@ -581,10 +617,15 @@ Extended status packets (frame type `0x12`) contain additional fields:
 | Offset | Field | Description |
 |---|---|---|
 | 8 | mytemp_f | Custom temperature setting |
-| 10-11 | hold_time_remaining | Seconds remaining in hold (big-endian) |
+| 10-11 | configured_hold_time | Session duration in seconds (little-endian) |
+| 12-13 | remaining_hold_time | Seconds remaining (little-endian) |
 | 14 | on_base | `0x00`=on-base, `0x01`=off-base |
-| 20 | error_code | Error indicator (0=no error) |
-| 22 | baby_mode | `0x01`=enabled, `0x00`=disabled |
+| 20 | error_code | Inherited interpretation; not reverified |
+| 23 | always_hold_enabled | V1 persistent hold flag |
+| 24-25 | always_hold_duration | V1 persistent duration in seconds (little-endian) |
+| 26 | baby_formula_enabled | `0x01`=enabled, `0x00`=disabled |
+| 27 | maintain_hold_enabled | V1 resume-hold flag |
+| 28 | sound_enabled | V1 audible notifications flag |
 
 ## Error States
 
@@ -624,10 +665,10 @@ The ACK mirrors the sequence number and command header from the original message
 **Recommended Flow:**
 1. Send command with sequence number
 2. Wait for ACK with matching sequence number (timeout: 1-2 seconds)
-3. Check ACK payload for success indicator
-4. Retry or handle failure as needed
+3. Check ACK payload for success indicator when present
+4. On timeout of selected absolute settings writes, obtain fresh extended status. If it confirms the setting already applied, do not replay it; if it confirms a different value, retry at most once and verify the result. If status is unavailable, report failure. Do not automatically replay heating or session timer commands.
 
-This replaces timing-based delays with proper protocol acknowledgments.
+Four-byte ACK prefixes have been observed for settings commands. An echoed selector or value has not been established. This replaces timing-based delays with protocol acknowledgments and, for selected settings, status-based verification.
 
 ## Operating Modes
 

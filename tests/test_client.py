@@ -13,6 +13,7 @@ from custom_components.cosori_kettle_ble.cosori_kettle.protocol import (
     Frame,
     MESSAGE_HEADER_TYPE,
     build_packet,
+    parse_frames,
 )
 
 
@@ -214,7 +215,7 @@ class TestSendFrame:
             assert result is None
             mock_bleak_client.write_gatt_char.assert_called()
             # ACK future should not be created
-            assert 0x01 not in client._pending_ack
+            assert not client._pending_ack
 
     @pytest.mark.asyncio
     async def test_send_frame_with_ack(self, client, mock_bleak_client):
@@ -224,8 +225,9 @@ class TestSendFrame:
             return_value=mock_bleak_client,
         ):
             await client.connect()
+            client._tx_seq = 0x02
 
-            frame = Frame(frame_type=0x22, seq=0x02, payload=b"\x01\x81\xD1\x00")
+            frame = Frame(frame_type=0x22, seq=0xFF, payload=b"\x01\x81\xD1\x00")
 
             # Create a task to simulate ACK reception
             async def send_and_receive_ack():
@@ -259,23 +261,24 @@ class TestSendFrame:
             return_value=mock_bleak_client,
         ):
             await client.connect()
+            client._tx_seq = 0x04
 
-            frame = Frame(frame_type=0x22, seq=0x04, payload=b"\x01\x81\xD1\x00")
+            frame = Frame(frame_type=0x22, seq=0xFF, payload=b"\x01\x81\xD1\x00")
 
             # Start the send but don't wait for completion
             send_task = asyncio.create_task(client.send_frame(frame, wait_for_ack=True))
-            await asyncio.sleep(0.01)
-
-            # Check that ACK future was created
-            assert 0x04 in client._pending_ack
-            assert isinstance(client._pending_ack[0x04], asyncio.Future)
-
-            # Clean up
-            send_task.cancel()
             try:
-                await send_task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.sleep(0.01)
+
+                # Only the allocated sequence has an ACK future.
+                assert set(client._pending_ack) == {0x04}
+                assert isinstance(client._pending_ack[0x04], asyncio.Future)
+            finally:
+                send_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await send_task
+
+            assert not client._pending_ack
 
     @pytest.mark.asyncio
     async def test_send_frame_splits_into_packets(self, client, mock_bleak_client):
@@ -312,7 +315,7 @@ class TestSendFrame:
                 await client.send_frame(frame, wait_for_ack=True)
 
             # ACK future should be cleaned up
-            assert 0x06 not in client._pending_ack
+            assert not client._pending_ack
 
     @pytest.mark.asyncio
     async def test_send_frame_cleans_up_pending_ack_on_timeout(self, client, mock_bleak_client):
@@ -330,7 +333,7 @@ class TestSendFrame:
                 await client.send_frame(frame, wait_for_ack=True)
 
             # ACK future should be cleaned up
-            assert 0x07 not in client._pending_ack
+            assert not client._pending_ack
 
 
 class TestWaitForAck:
@@ -644,8 +647,9 @@ class TestConcurrency:
             return_value=mock_bleak_client,
         ):
             await client.connect()
+            client._tx_seq = 0x22
 
-            frame = Frame(frame_type=0x22, seq=0x22, payload=b"\x01\x81\xD1\x00")
+            frame = Frame(frame_type=0x22, seq=0xFF, payload=b"\x01\x81\xD1\x00")
 
             # Simulate sending with ACK (first 4 bytes must match)
             ack_frame = Frame(
@@ -721,12 +725,19 @@ class TestEdgeCases:
         ):
             await client.connect()
 
-            # Send frames with different seq numbers
+            # The client owns the wire sequence and wraps from 255 to 0.
+            client._tx_seq = 0xFE
             for seq in [0x00, 0x01, 0xFF]:
                 frame = Frame(frame_type=0x22, seq=seq, payload=b"\x01\x81\xD1\x00")
                 await client.send_frame(frame, wait_for_ack=False)
 
-            assert mock_bleak_client.write_gatt_char.call_count >= 3
+            wire_data = bytearray(b"".join(
+                write.args[1] for write in mock_bleak_client.write_gatt_char.await_args_list
+            ))
+            frames, consumed = parse_frames(wire_data)
+            assert consumed == len(wire_data)
+            assert [frame.seq for frame in frames] == [0xFE, 0xFF, 0x00]
+            assert client._tx_seq == 0x01
 
     def test_ack_timeout_configuration(self, client):
         """Test ACK timeout configuration."""

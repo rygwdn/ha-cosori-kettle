@@ -15,6 +15,7 @@ from .exceptions import (
 )
 from .protocol import (
     ExtendedStatus,
+    Frame,
     MODE_BOIL,
     MODE_COFFEE,
     MODE_GREEN_TEA,

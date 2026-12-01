@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 import logging
 from typing import Any
@@ -19,13 +20,21 @@ from homeassistant.helpers.device_registry import (
 )
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from homeassistant.helpers.storage import Store
+
 from .const import (
-    ACK_HEADER_TYPE,
     ACK_TIMEOUT_RETRY_DELAY,
     DOMAIN,
     MAX_RECONNECT_ATTEMPTS,
     PROTOCOL_VERSION_V1,
     UPDATE_INTERVAL,
+    MAX_TEMP_F,
+    MIN_TEMP_F,
+    MODE_BOIL,
+    MODE_COFFEE,
+    MODE_GREEN_TEA,
+    MODE_MY_TEMP,
+    MODE_OOLONG,
 )
 from .cosori_kettle.client import CosoriKettleBLEClient
 from .cosori_kettle.exceptions import (
@@ -43,6 +52,14 @@ from .cosori_kettle.protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Temperature for each fixed mode (in Fahrenheit)
+MODE_TEMPS = {
+    MODE_BOIL: 212,
+    MODE_GREEN_TEA: 180,
+    MODE_OOLONG: 195,
+    MODE_COFFEE: 205,
+}
 
 
 class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -71,6 +88,13 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._protocol_version = PROTOCOL_VERSION_V1
         self._registration_key = registration_key
         self._lock = asyncio.Lock()
+
+        self._store = Store(
+            hass, 1, f"{DOMAIN}.{ble_device.address}.preferences"
+        )
+        self._preferences: dict[str, Any] = {
+            "always_hold_duration": 1800,
+        }
 
         # Device information
         self._hw_version: str | None = None
@@ -125,8 +149,36 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return the detected protocol version."""
         return self._protocol_version
 
+    def supports_setting(self, field: str) -> bool:
+        """Whether the latest extended status reports a V1 setting."""
+        return (
+            self._protocol_version == PROTOCOL_VERSION_V1
+            and type((self.data or {}).get(field)) is bool
+        )
+
+    async def _require_setting(self, field: str, name: str) -> ExtendedStatus:
+        """Check current capability before writing a new V1 setting.
+
+        Caller holds the coordinator lock. Never send an unverified setting
+        command to legacy or unknown firmware.
+        """
+        if self._protocol_version != PROTOCOL_VERSION_V1:
+            raise UpdateFailed(f"{name} requires protocol V1")
+        status = await self._read_setting_status()
+        if type(getattr(status, field)) is not bool:
+            raise UpdateFailed(f"{name} is not reported by this kettle")
+        return status
+
     async def async_start(self) -> None:
         """Start the coordinator."""
+        stored = await self._store.async_load()
+        if isinstance(stored, dict):
+            self._preferences.update(stored)
+
+        duration = self._preferences.get("always_hold_duration")
+        if type(duration) is not int or not 300 <= duration <= 3600:
+            self._preferences["always_hold_duration"] = 1800
+
         try:
             await self._connect()
             # Do initial update
@@ -136,8 +188,12 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
 
     async def async_stop(self) -> None:
-        """Stop the coordinator."""
-        await self._disconnect()
+        """Disconnect and persist preferences before an entry reload."""
+        async with self._lock:
+            await self._disconnect()
+            # Flush any delayed preference write before a new coordinator
+            # loads the same storage key.
+            await self._store.async_save(self._preferences.copy())
 
     async def _connect(self) -> None:
         """Connect to the device."""
@@ -249,8 +305,67 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if status.valid:
                 self._update_data_from_compact_status(status)
 
+    @property
+    def last_heating_setting(self) -> tuple[int, int]:
+        """Return the last valid heating setting."""
+        mode = self._preferences.get("last_mode")
+        temp = self._preferences.get("last_temp")
+
+        if (
+            type(mode) is int
+            and mode in (
+                MODE_BOIL, MODE_COFFEE, MODE_GREEN_TEA,
+                MODE_OOLONG, MODE_MY_TEMP
+            )
+            and type(temp) is int
+            and MIN_TEMP_F <= temp <= MAX_TEMP_F
+        ):
+            return mode, temp
+
+        return MODE_BOIL, 212
+
+    def _remember_heating_setting(
+        self, stage: int, mode: int, temp: int
+    ) -> None:
+        """Remember the last observed heating setting."""
+        if stage not in (1, 2, 3):
+            return
+
+        if mode not in (
+            MODE_BOIL, MODE_COFFEE, MODE_GREEN_TEA,
+            MODE_OOLONG, MODE_MY_TEMP
+        ):
+            return
+
+        if not MIN_TEMP_F <= temp <= MAX_TEMP_F:
+            return
+
+        if (mode, temp) == self.last_heating_setting:
+            return
+
+        self._preferences["last_mode"] = mode
+        self._preferences["last_temp"] = temp
+        self._store.async_delay_save(
+            lambda: self._preferences.copy(), 1
+        )
+
     def _update_data_from_status(self, status: ExtendedStatus) -> None:
         """Update coordinator data from extended status."""
+        self._remember_heating_setting(
+            status.stage, status.mode, status.setpoint
+        )
+
+        duration = status.always_hold_duration
+
+        if (
+            duration is not None
+            and 300 <= duration <= 3600
+            and duration != self._preferences.get("always_hold_duration")
+        ):
+            self._preferences["always_hold_duration"] = duration
+            self._store.async_delay_save(
+                lambda: self._preferences.copy(), 1
+            )
         self.async_set_updated_data({
             "stage": status.stage,
             "mode": status.mode,
@@ -261,6 +376,10 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "remaining_hold_time": status.remaining_hold_time,
             "on_base": status.on_base,
             "baby_formula_enabled": status.baby_formula_enabled,
+            "maintain_hold_enabled": status.maintain_hold_enabled,
+            "sound_enabled": status.sound_enabled,
+            "always_hold_enabled": status.always_hold_enabled,
+            "always_hold_duration": status.always_hold_duration,
             "heating": status.stage > 0,
         })
 
@@ -271,6 +390,11 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         It only contains: stage, mode, setpoint, temp
         Preserve extended-only fields from previous data.
         """
+
+        self._remember_heating_setting(
+            status.stage, status.mode, status.setpoint
+        )
+
         # Start with existing data to preserve extended fields
         data = self.data.copy() if self.data else {}
 
@@ -447,20 +571,211 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 f"Failed to reconnect after {MAX_RECONNECT_ATTEMPTS} attempts"
                             ) from err
 
-    async def async_set_mode(self, mode: int, temp_f: int, hold_time: int) -> None:
-        """Set heating mode."""
+    def _heating_hold_time(self, status: ExtendedStatus) -> int:
+        """Resolve the configured hold duration from fresh status."""
+        if self._protocol_version == PROTOCOL_VERSION_V1:
+            if status.always_hold_enabled is True:
+                duration = status.always_hold_duration
+                if type(duration) is not int or not 300 <= duration <= 3600:
+                    raise UpdateFailed("Invalid Always Hold duration")
+                return duration
+            if status.always_hold_enabled is None:
+                _LOGGER.debug("Always Hold not reported; using legacy zero hold")
+        return 0
+
+    async def async_start_heating(self) -> None:
+        """Resume the remembered preset only if fresh status confirms idle."""
         async with self._lock:
+            status = await self._read_setting_status()
+            if status.stage in (1, 2, 3):
+                _LOGGER.debug("Kettle already active; skipping generic turn-on")
+                return
+            if status.stage != 0:
+                raise UpdateFailed("Cannot start kettle: unknown heating stage")
+
+            mode, temp_f = self.last_heating_setting
+            temp_f = MODE_TEMPS.get(mode, temp_f)
+            hold_time = self._heating_hold_time(status)
             await self._client.send_set_mode(mode, temp_f, hold_time)
+
+    async def async_set_mode(
+        self, mode: int, temp_f: int, hold_time: int | None = None
+    ) -> None:
+        """Set an explicit heating mode, respecting Always Hold Temp."""
+        async with self._lock:
+            if not self._client or not self._client.is_connected:
+                raise UpdateFailed("Kettle is not connected")
+
+            if hold_time is None:
+                hold_time = 0
+                if self._protocol_version == PROTOCOL_VERSION_V1:
+                    status = await self._read_setting_status()
+                    hold_time = self._heating_hold_time(status)
+
+            await self._client.send_set_mode(mode, temp_f, hold_time)
+
+    async def _read_setting_status(self) -> ExtendedStatus:
+        """Read fresh status; retry a timed-out read once. Caller holds lock."""
+        for attempt in range(2):
+            if not self._client or not self._client.is_connected:
+                raise UpdateFailed("Kettle is not connected")
+            try:
+                payload = await self._client.send_status_request()
+            except asyncio.TimeoutError as err:
+                if attempt == 1:
+                    raise UpdateFailed("Kettle status request timed out") from err
+                await asyncio.sleep(0.75)
+                continue
+            except BleakError as err:
+                raise UpdateFailed(f"Bluetooth error reading kettle status: {err}") from err
+
+            status = parse_extended_status(payload or b"")
+            if not status.valid:
+                raise UpdateFailed("Kettle status unavailable")
+            return status
+
+        raise UpdateFailed("Kettle status unavailable")
+
+    async def _set_with_verified_retry(
+        self,
+        name: str,
+        send: Callable[[], Awaitable[bytes | None]],
+        matches: Callable[[ExtendedStatus], bool | None],
+    ) -> None:
+        """Retry an absolute setting only after a timeout and fresh readback.
+
+        Caller holds the coordinator lock. None from matches means the
+        relevant state is unknown, not that the setting needs retransmission.
+        Heating, authentication and timer commands must not use this helper.
+        """
+        if not self._client or not self._client.is_connected:
+            raise UpdateFailed("Kettle is not connected")
+
+        try:
+            await send()
+            return  # Existing entity refresh handles the normal ACK path.
+        except asyncio.TimeoutError:
+            _LOGGER.warning("ACK timeout setting %s; checking device state", name)
+
+        await asyncio.sleep(0.75)
+        status = await self._read_setting_status()
+        matched = matches(status)
+        if matched is True:
+            _LOGGER.info("%s already applied despite ACK timeout", name)
+            return
+        if matched is not False:
+            raise UpdateFailed(f"Cannot verify {name}; not retrying")
+
+        _LOGGER.warning("%s not applied; retrying once", name)
+        try:
+            await send()
+        except asyncio.TimeoutError:
+            _LOGGER.warning("Retry ACK timed out for %s; checking device state", name)
+
+        # Even if the retry ACK is lost, report success only on fresh readback.
+        # Explicit firmware errors and other exceptions are never retried.
+        await asyncio.sleep(0.75)
+        status = await self._read_setting_status()
+        if matches(status) is not True:
+            raise UpdateFailed(f"Could not confirm {name} after retry")
+        _LOGGER.info("%s verified after retry", name)
 
     async def async_set_my_temp(self, temp_f: int) -> None:
         """Set my temp."""
+        temp_f = max(MIN_TEMP_F, min(MAX_TEMP_F, temp_f))
         async with self._lock:
-            await self._client.send_set_my_temp(temp_f)
+            await self._set_with_verified_retry(
+                "MyBrew temperature",
+                lambda: self._client.send_set_my_temp(temp_f),
+                lambda status: status.my_temp == temp_f
+                if type(status.my_temp) is int
+                and MIN_TEMP_F <= status.my_temp <= MAX_TEMP_F else None,
+            )
 
     async def async_set_baby_formula(self, enabled: bool) -> None:
         """Set baby formula mode."""
         async with self._lock:
             await self._client.send_set_baby_formula(enabled)
+
+    async def async_set_maintain_hold(self, enabled: bool) -> None:
+        """Set Maintain Hold Temp."""
+        async with self._lock:
+            await self._require_setting("maintain_hold_enabled", "Maintain Hold Temp")
+            await self._set_with_verified_retry(
+                "Maintain Hold Temp",
+                lambda: self._client.send_set_maintain_hold(enabled),
+                lambda status: status.maintain_hold_enabled is enabled
+                if status.maintain_hold_enabled is not None else None,
+            )
+
+    async def async_set_sound(self, enabled: bool) -> None:
+        """Enable or disable kettle sounds."""
+        async with self._lock:
+            await self._require_setting("sound_enabled", "Kettle Sounds")
+            await self._set_with_verified_retry(
+                "Kettle Sounds",
+                lambda: self._client.send_set_sound(enabled),
+                lambda status: status.sound_enabled is enabled
+                if status.sound_enabled is not None else None,
+            )
+
+    async def async_set_always_hold(self, enabled: bool) -> None:
+        """Enable or disable Always Hold Temp."""
+        async with self._lock:
+            status = await self._require_setting(
+                "always_hold_enabled", "Always Hold Temp"
+            )
+
+            seconds = 0
+            if enabled:
+                seconds = status.always_hold_duration
+                if type(seconds) is not int or not 300 <= seconds <= 3600:
+                    seconds = self._preferences.get("always_hold_duration", 1800)
+                if type(seconds) is not int or not 300 <= seconds <= 3600:
+                    seconds = 1800
+
+            def matches(status: ExtendedStatus) -> bool | None:
+                if status.always_hold_enabled is None:
+                    return None
+                if status.always_hold_enabled is not enabled:
+                    return False
+                if not enabled:
+                    return True
+                if status.always_hold_duration is None:
+                    return None
+                return status.always_hold_duration == seconds
+
+            await self._set_with_verified_retry(
+                "Always Hold Temp",
+                lambda: self._client.send_set_always_hold(enabled, seconds),
+                matches,
+            )
+
+    async def async_set_always_hold_duration(self, seconds: int) -> None:
+        """Set persistent Always Hold duration without re-enabling a disabled setting."""
+        if type(seconds) is not int or not 300 <= seconds <= 3600:
+            raise ValueError("Invalid Always Hold duration")
+
+        async with self._lock:
+            status = await self._require_setting(
+                "always_hold_enabled", "Always Hold duration"
+            )
+            if status.always_hold_enabled is not True:
+                raise UpdateFailed("Always Hold Temp must be enabled")
+
+            def matches(status: ExtendedStatus) -> bool | None:
+                if status.always_hold_enabled is not True:
+                    # A physical disable must not be undone by a duration retry.
+                    return None
+                if status.always_hold_duration is None:
+                    return None
+                return status.always_hold_duration == seconds
+
+            await self._set_with_verified_retry(
+                "Always Hold duration",
+                lambda: self._client.send_set_always_hold(True, seconds),
+                matches,
+            )
 
     async def async_set_hold_time(self, seconds: int) -> None:
         """Set keep warm hold time in seconds (0 disables)."""

@@ -318,13 +318,21 @@ class TestReconfigure:
         ) as mock_kettle_cls, patch.object(
             mock_config_flow, "async_update_reload_and_abort"
         ) as mock_update:
-            mock_kettle = AsyncMock()
-            mock_kettle_cls.return_value.__aenter__ = AsyncMock(return_value=mock_kettle)
-            mock_kettle_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_kettle = mock_kettle_cls.return_value
+            mock_kettle._client.connect = AsyncMock()
             mock_kettle.pair = AsyncMock()
+            mock_kettle.disconnect = AsyncMock()
             mock_update.return_value = {"type": FlowResultType.ABORT, "reason": "reauth_successful"}
 
             await mock_config_flow.async_step_pair_device(user_input={})
 
+        mock_kettle._client.connect.assert_awaited_once()
+        mock_kettle.pair.assert_awaited_once()
+        mock_kettle.disconnect.assert_awaited_once()
+        assert [
+            call[0]
+            for call in mock_kettle.mock_calls
+            if call[0] in ("_client.connect", "pair", "disconnect")
+        ] == ["_client.connect", "pair", "disconnect"]
         mock_update.assert_called_once()
         assert CONF_REGISTRATION_KEY in mock_update.call_args[1]["data_updates"]

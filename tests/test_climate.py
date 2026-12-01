@@ -9,6 +9,7 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.cosori_kettle_ble.const import (
     DOMAIN,
@@ -57,6 +58,8 @@ def mock_coordinator():
         "manufacturer": "Cosori",
         "model": "Smart Kettle",
     }
+    coordinator.last_heating_setting = (MODE_BOIL, 212)
+    coordinator.async_start_heating = AsyncMock()
     coordinator.async_set_mode = AsyncMock()
     coordinator.async_request_refresh = AsyncMock()
     coordinator.async_stop_heating = AsyncMock()
@@ -152,13 +155,15 @@ class TestCosoriKettleClimateProperties:
 
     def test_target_temperature(self, climate_entity, mock_coordinator):
         """Test target temperature property."""
-        mock_coordinator.data = {"setpoint": 212}
+        mock_coordinator.data = {"heating": True, "setpoint": 212}
         assert climate_entity.target_temperature == 212
 
-    def test_target_temperature_none_when_no_data(self, climate_entity, mock_coordinator):
-        """Test target temperature returns None when no coordinator data."""
+    def test_target_temperature_remembered_when_no_data(self, climate_entity, mock_coordinator):
+        """Test remembered target and default Boil without live data."""
         mock_coordinator.data = None
-        assert climate_entity.target_temperature is None
+        assert climate_entity.target_temperature == 212
+        mock_coordinator.last_heating_setting = (MODE_MY_TEMP, 187)
+        assert climate_entity.target_temperature == 187
 
     def test_hvac_mode_heat_when_heating(self, climate_entity, mock_coordinator):
         """Test HVAC mode is HEAT when actively heating."""
@@ -177,33 +182,35 @@ class TestCosoriKettleClimateProperties:
 
     def test_preset_mode_boil(self, climate_entity, mock_coordinator):
         """Test preset mode is BOIL when in boil mode."""
-        mock_coordinator.data = {"mode": MODE_BOIL}
+        mock_coordinator.data = {"heating": True, "mode": MODE_BOIL}
         assert climate_entity.preset_mode == PRESET_BOIL
 
     def test_preset_mode_green_tea(self, climate_entity, mock_coordinator):
         """Test preset mode is GREEN_TEA when in green tea mode."""
-        mock_coordinator.data = {"mode": MODE_GREEN_TEA}
+        mock_coordinator.data = {"heating": True, "mode": MODE_GREEN_TEA}
         assert climate_entity.preset_mode == PRESET_GREEN_TEA
 
     def test_preset_mode_oolong(self, climate_entity, mock_coordinator):
         """Test preset mode is OOLONG when in oolong mode."""
-        mock_coordinator.data = {"mode": MODE_OOLONG}
+        mock_coordinator.data = {"heating": True, "mode": MODE_OOLONG}
         assert climate_entity.preset_mode == PRESET_OOLONG
 
     def test_preset_mode_coffee(self, climate_entity, mock_coordinator):
         """Test preset mode is COFFEE when in coffee mode."""
-        mock_coordinator.data = {"mode": MODE_COFFEE}
+        mock_coordinator.data = {"heating": True, "mode": MODE_COFFEE}
         assert climate_entity.preset_mode == PRESET_COFFEE
 
     def test_preset_mode_my_temp(self, climate_entity, mock_coordinator):
         """Test preset mode is MY_TEMP when in my temp mode."""
-        mock_coordinator.data = {"mode": MODE_MY_TEMP}
+        mock_coordinator.data = {"heating": True, "mode": MODE_MY_TEMP}
         assert climate_entity.preset_mode == PRESET_MY_TEMP
 
-    def test_preset_mode_none_when_no_data(self, climate_entity, mock_coordinator):
-        """Test preset mode is None when no coordinator data."""
+    def test_preset_mode_remembered_when_no_data(self, climate_entity, mock_coordinator):
+        """Test remembered preset and default Boil without live data."""
         mock_coordinator.data = None
-        assert climate_entity.preset_mode is None
+        assert climate_entity.preset_mode == PRESET_BOIL
+        mock_coordinator.last_heating_setting = (MODE_OOLONG, 195)
+        assert climate_entity.preset_mode == PRESET_OOLONG
 
     def test_hvac_action_heating(self, climate_entity, mock_coordinator):
         """Test HVAC action is HEATING when actively heating."""
@@ -235,7 +242,7 @@ class TestCosoriKettleClimateSetTemperature:
         """Test setting temperature to custom value uses MY_TEMP mode."""
         await climate_entity.async_set_temperature(temperature=175)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 175, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 175)
         mock_coordinator.async_request_refresh.assert_called_once()
 
     @pytest.mark.asyncio
@@ -243,49 +250,49 @@ class TestCosoriKettleClimateSetTemperature:
         """Test temperature near 212F uses BOIL mode."""
         await climate_entity.async_set_temperature(temperature=211)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_BOIL, 212, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_BOIL, 212)
 
     @pytest.mark.asyncio
     async def test_set_temperature_near_green_tea_uses_green_tea_mode(self, climate_entity, mock_coordinator):
         """Test temperature near 180F uses GREEN_TEA mode."""
         await climate_entity.async_set_temperature(temperature=181)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180)
 
     @pytest.mark.asyncio
     async def test_set_temperature_near_oolong_uses_oolong_mode(self, climate_entity, mock_coordinator):
         """Test temperature near 195F uses OOLONG mode."""
         await climate_entity.async_set_temperature(temperature=194)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_OOLONG, 195, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_OOLONG, 195)
 
     @pytest.mark.asyncio
     async def test_set_temperature_near_coffee_uses_coffee_mode(self, climate_entity, mock_coordinator):
         """Test temperature near 205F uses COFFEE mode."""
         await climate_entity.async_set_temperature(temperature=206)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_COFFEE, 205, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_COFFEE, 205)
 
     @pytest.mark.asyncio
     async def test_set_temperature_exact_preset_value(self, climate_entity, mock_coordinator):
         """Test setting exact preset temperature uses that mode."""
         await climate_entity.async_set_temperature(temperature=180)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180)
 
     @pytest.mark.asyncio
     async def test_set_temperature_outside_preset_range(self, climate_entity, mock_coordinator):
         """Test temperature outside preset range uses MY_TEMP."""
         await climate_entity.async_set_temperature(temperature=190)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 190, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 190)
 
     @pytest.mark.asyncio
     async def test_set_temperature_converts_to_int(self, climate_entity, mock_coordinator):
         """Test temperature is converted to int."""
         await climate_entity.async_set_temperature(temperature=180.9)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180)
 
     @pytest.mark.asyncio
     async def test_set_temperature_missing_temperature_kwarg(self, climate_entity, mock_coordinator):
@@ -300,14 +307,14 @@ class TestCosoriKettleClimateSetTemperature:
         """Test setting minimum temperature."""
         await climate_entity.async_set_temperature(temperature=MIN_TEMP_F)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, MIN_TEMP_F, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, MIN_TEMP_F)
 
     @pytest.mark.asyncio
     async def test_set_temperature_max_value(self, climate_entity, mock_coordinator):
         """Test setting maximum temperature uses BOIL mode."""
         await climate_entity.async_set_temperature(temperature=MAX_TEMP_F)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_BOIL, 212, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_BOIL, 212)
 
 
 class TestCosoriKettleClimateSetHVACMode:
@@ -323,24 +330,23 @@ class TestCosoriKettleClimateSetHVACMode:
 
     @pytest.mark.asyncio
     async def test_set_hvac_mode_heat(self, climate_entity, mock_coordinator):
-        """Test setting HVAC mode to HEAT uses current preset or MY_TEMP."""
+        """Test setting HVAC mode to HEAT delegates to the coordinator."""
         mock_coordinator.data = {"mode": MODE_BOIL, "my_temp": 180}
         await climate_entity.async_set_hvac_mode(HVACMode.HEAT)
 
-        # Should use current preset (BOIL)
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_BOIL, 212, 0)
-        # Called twice: once in async_set_hvac_mode and once in async_set_preset_mode
-        assert mock_coordinator.async_request_refresh.call_count == 2
+        mock_coordinator.async_start_heating.assert_awaited_once_with()
+        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_request_refresh.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_set_hvac_mode_heat_uses_my_temp_default(self, climate_entity, mock_coordinator):
-        """Test setting HVAC mode to HEAT with no current preset uses MY_TEMP."""
+    async def test_set_hvac_mode_heat_without_cached_data(self, climate_entity, mock_coordinator):
+        """Test generic HEAT delegates even without cached status."""
         mock_coordinator.data = None
         await climate_entity.async_set_hvac_mode(HVACMode.HEAT)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 212, 0)
-        # Called twice: once in async_set_hvac_mode and once in async_set_preset_mode
-        assert mock_coordinator.async_request_refresh.call_count == 2
+        mock_coordinator.async_start_heating.assert_awaited_once_with()
+        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_request_refresh.assert_awaited_once()
 
 
 class TestCosoriKettleClimateSetPresetMode:
@@ -351,7 +357,7 @@ class TestCosoriKettleClimateSetPresetMode:
         """Test setting preset mode to BOIL."""
         await climate_entity.async_set_preset_mode(PRESET_BOIL)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_BOIL, 212, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_BOIL, 212)
         mock_coordinator.async_request_refresh.assert_called_once()
 
     @pytest.mark.asyncio
@@ -359,7 +365,7 @@ class TestCosoriKettleClimateSetPresetMode:
         """Test setting preset mode to GREEN_TEA."""
         await climate_entity.async_set_preset_mode(PRESET_GREEN_TEA)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_GREEN_TEA, 180)
         mock_coordinator.async_request_refresh.assert_called_once()
 
     @pytest.mark.asyncio
@@ -367,7 +373,7 @@ class TestCosoriKettleClimateSetPresetMode:
         """Test setting preset mode to OOLONG."""
         await climate_entity.async_set_preset_mode(PRESET_OOLONG)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_OOLONG, 195, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_OOLONG, 195)
         mock_coordinator.async_request_refresh.assert_called_once()
 
     @pytest.mark.asyncio
@@ -375,7 +381,7 @@ class TestCosoriKettleClimateSetPresetMode:
         """Test setting preset mode to COFFEE."""
         await climate_entity.async_set_preset_mode(PRESET_COFFEE)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_COFFEE, 205, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_COFFEE, 205)
         mock_coordinator.async_request_refresh.assert_called_once()
 
     @pytest.mark.asyncio
@@ -384,28 +390,34 @@ class TestCosoriKettleClimateSetPresetMode:
         mock_coordinator.data = {"my_temp": 180}
         await climate_entity.async_set_preset_mode(PRESET_MY_TEMP)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 180, 0)
+        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 180)
         mock_coordinator.async_request_refresh.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_set_preset_mode_my_temp_uses_default_when_no_data(
+    async def test_set_preset_mode_my_temp_rejects_no_data(
         self, climate_entity, mock_coordinator
     ):
-        """Test that MY_TEMP preset uses default 212F when no my_temp in data."""
+        """Test explicit MyBrew is rejected without status."""
         mock_coordinator.data = None
-        await climate_entity.async_set_preset_mode(PRESET_MY_TEMP)
+        with pytest.raises(HomeAssistantError, match="MyBrew temperature is unavailable"):
+            await climate_entity.async_set_preset_mode(PRESET_MY_TEMP)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 212, 0)
+        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_start_heating.assert_not_called()
+        mock_coordinator.async_request_refresh.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_set_preset_mode_my_temp_uses_default_when_missing(
+    async def test_set_preset_mode_my_temp_rejects_missing(
         self, climate_entity, mock_coordinator
     ):
-        """Test that MY_TEMP preset uses default 212F when my_temp missing from data."""
+        """Test explicit MyBrew is rejected without a target."""
         mock_coordinator.data = {"temperature": 75}
-        await climate_entity.async_set_preset_mode(PRESET_MY_TEMP)
+        with pytest.raises(HomeAssistantError, match="MyBrew temperature is unavailable"):
+            await climate_entity.async_set_preset_mode(PRESET_MY_TEMP)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 212, 0)
+        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_start_heating.assert_not_called()
+        mock_coordinator.async_request_refresh.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_set_preset_mode_invalid_preset(self, climate_entity, mock_coordinator):
@@ -425,8 +437,9 @@ class TestCosoriKettleClimateTurnOnOff:
         mock_coordinator.data = {"mode": MODE_MY_TEMP, "my_temp": 180}
         await climate_entity.async_turn_on()
 
-        # Should start heating with current preset
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 180, 0)
+        mock_coordinator.async_start_heating.assert_awaited_once_with()
+        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_request_refresh.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_turn_off(self, climate_entity, mock_coordinator):
@@ -454,10 +467,14 @@ class TestCosoriKettleClimateCoordinatorDataUpdates:
         self, climate_entity, mock_coordinator
     ):
         """Test target temperature reflects coordinator data changes."""
-        mock_coordinator.data = {"setpoint": 180}
+        mock_coordinator.data = {"heating": True, "setpoint": 180}
         assert climate_entity.target_temperature == 180
 
-        mock_coordinator.data = {"setpoint": 205}
+        mock_coordinator.data = {"heating": True, "setpoint": 205}
+        assert climate_entity.target_temperature == 205
+
+        mock_coordinator.last_heating_setting = (MODE_COFFEE, 205)
+        mock_coordinator.data = {"heating": False, "setpoint": 0}
         assert climate_entity.target_temperature == 205
 
     def test_hvac_mode_updates_from_coordinator(self, climate_entity, mock_coordinator):
@@ -473,13 +490,17 @@ class TestCosoriKettleClimateCoordinatorDataUpdates:
 
     def test_preset_mode_updates_from_coordinator(self, climate_entity, mock_coordinator):
         """Test preset mode reflects coordinator data changes."""
-        mock_coordinator.data = {"mode": MODE_BOIL}
+        mock_coordinator.data = {"heating": True, "mode": MODE_BOIL}
         assert climate_entity.preset_mode == PRESET_BOIL
 
-        mock_coordinator.data = {"mode": MODE_MY_TEMP}
+        mock_coordinator.data = {"heating": True, "mode": MODE_MY_TEMP}
         assert climate_entity.preset_mode == PRESET_MY_TEMP
 
-        mock_coordinator.data = {"mode": MODE_GREEN_TEA}
+        mock_coordinator.data = {"heating": True, "mode": MODE_GREEN_TEA}
+        assert climate_entity.preset_mode == PRESET_GREEN_TEA
+
+        mock_coordinator.last_heating_setting = (MODE_GREEN_TEA, 180)
+        mock_coordinator.data = {"heating": False, "mode": MODE_BOIL}
         assert climate_entity.preset_mode == PRESET_GREEN_TEA
 
     def test_hvac_action_updates_from_coordinator(self, climate_entity, mock_coordinator):
@@ -569,10 +590,13 @@ class TestCosoriKettleClimateEdgeCases:
 
     @pytest.mark.asyncio
     async def test_set_temperature_with_zero(self, climate_entity, mock_coordinator):
-        """Test setting temperature to zero calls coordinator with 0."""
-        await climate_entity.async_set_temperature(temperature=0)
+        """Test an out-of-range temperature is rejected before sending."""
+        with pytest.raises(HomeAssistantError, match="Kettle target temperature must be"):
+            await climate_entity.async_set_temperature(temperature=0)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 0, 0)
+        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_start_heating.assert_not_called()
+        mock_coordinator.async_request_refresh.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_multiple_set_temperature_calls(self, climate_entity, mock_coordinator):
@@ -593,11 +617,10 @@ class TestCosoriKettleClimateEdgeCases:
         await climate_entity.async_set_hvac_mode(HVACMode.OFF)
         await climate_entity.async_set_hvac_mode(HVACMode.HEAT)
 
-        assert mock_coordinator.async_set_mode.call_count == 2
-        assert mock_coordinator.async_stop_heating.call_count == 1
-        # Called 5 times: 2x for first HEAT (set_hvac_mode + set_preset_mode),
-        # 1x for OFF, 2x for second HEAT
-        assert mock_coordinator.async_request_refresh.call_count == 5
+        assert mock_coordinator.async_start_heating.await_count == 2
+        mock_coordinator.async_stop_heating.assert_awaited_once()
+        mock_coordinator.async_set_mode.assert_not_called()
+        assert mock_coordinator.async_request_refresh.await_count == 3
 
     @pytest.mark.asyncio
     async def test_set_preset_mode_sequence(self, climate_entity, mock_coordinator):
@@ -612,7 +635,7 @@ class TestCosoriKettleClimateEdgeCases:
 
         # Verify correct modes were set
         calls = mock_coordinator.async_set_mode.call_args_list
-        assert calls[0][0] == (MODE_BOIL, 212, 0)
-        assert calls[1][0] == (MODE_GREEN_TEA, 180, 0)
-        assert calls[2][0] == (MODE_OOLONG, 195, 0)
-        assert calls[3][0] == (MODE_COFFEE, 205, 0)
+        assert calls[0][0] == (MODE_BOIL, 212)
+        assert calls[1][0] == (MODE_GREEN_TEA, 180)
+        assert calls[2][0] == (MODE_OOLONG, 195)
+        assert calls[3][0] == (MODE_COFFEE, 205)

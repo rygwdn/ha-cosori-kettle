@@ -48,8 +48,17 @@ def registration_key():
 
 @pytest.fixture
 def coordinator(mock_hass, mock_ble_device, registration_key):
-    """Create a coordinator instance."""
-    return CosoriKettleCoordinator(mock_hass, mock_ble_device, registration_key)
+    """Create a coordinator with isolated preference storage."""
+    with patch(
+        "custom_components.cosori_kettle_ble.coordinator.Store",
+        autospec=True,
+    ) as mock_store:
+        mock_store.return_value.async_load = AsyncMock(return_value=None)
+        mock_store.return_value.async_save = AsyncMock()
+
+        yield CosoriKettleCoordinator(
+            mock_hass, mock_ble_device, registration_key
+        )
 
 
 @pytest.fixture
