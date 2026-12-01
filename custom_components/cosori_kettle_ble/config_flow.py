@@ -161,9 +161,12 @@ class CosoriKettleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             # Attempt pairing
             try:
-                async with CosoriKettle(ble_device, registration_key) as kettle:
-                    await kettle.pair()  # Sends register + hello
-
+                kettle = CosoriKettle(ble_device, registration_key)
+                try:
+                    await kettle._client.connect()
+                    await kettle.pair()
+                finally:
+                    await kettle.disconnect()
                 if self._update_entry:
                     return self.async_update_reload_and_abort(
                         self._update_entry,

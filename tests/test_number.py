@@ -39,7 +39,7 @@ class TestCosoriKettleKeepWarmDurationInit:
         assert number_entity.has_entity_name is True
 
     def test_name(self, number_entity):
-        assert number_entity.name == "Keep Warm Duration"
+        assert number_entity.name == "Session Keep Warm Duration"
 
     def test_min_value(self, number_entity):
         assert number_entity.native_min_value == 0

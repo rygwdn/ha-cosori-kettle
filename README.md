@@ -7,8 +7,10 @@ Control your Cosori smart kettle from Home Assistant via Bluetooth Low Energy (d
 - **Real-time monitoring**: Temperature, setpoint, on-base status, heating state
 - **Remote control**: Start/stop heating, adjust target temperature (40-100°C / 104-212°F)
 - **Climate entity**: Native thermostat card with preset modes (Boil, Green Tea, Oolong, Coffee, MyBrew)
-- **Automation-ready**: Full Home Assistant integration with delay start and hold timers
-- **Automatic protocol detection**: Supports V0 and V1 firmware versions
+- **Automation-ready**: Schedule heating with Home Assistant automations and control hold timers
+- **Remembered heating settings**: Generic turn-on resumes the last valid observed preset and temperature
+- **Additional controls**: Writable MyBrew temperature, Maintain Hold Temp, Kettle Sounds, and persistent Always Hold settings
+- **Automatic protocol detection**: V0 and V1 firmware handling; new V1 settings require recognized status fields
 
 ## Credits
 
@@ -18,11 +20,12 @@ Built on top of the original [ESPHome implementation](https://github.com/barrymi
 
 - [**Cosori Electric Gooseneck Kettle** with BLE](https://www.amazon.com/COSORI-Electric-Gooseneck-Variable-Stainless/dp/B08BFS92RP)
 - **Model:** CS108-NK
+- **Hardware tested for the additional controls:** 1.0.00, firmware R0007V0012 (V1). Older V0 hardware has not been retested.
 
 **Specifications:**
 - Temperature range: 40-100°C (104-212°F)
-- Delay start: 0 minutes to 12 hours
-- Hold time: 0 minutes to 60 minutes
+- Native delayed start: advertised up to 12 hours; not exposed by this Home Assistant integration and not independently verified in this update
+- Hold time: advertised up to 60 minutes; the existing session control exposes a wider range that has not been fully verified
 
 **IMPORTANT:** The kettle only supports ONE BLE connection at a time. Disconnect from the official app or other devices before connecting.
 
@@ -113,9 +116,19 @@ The integration automatically creates a climate entity in Home Assistant, allowi
 ### Provided Entities
 
 - **Climate entity** - Off/Heat mode with temperature control and preset modes
-- **Sensors** - Temperature, Setpoint, On Base status, Heating status
-- **Switches** - Heating control
-- **Number slider** - Target temperature adjustment (104-212°F)
+- **Sensors** - Temperature, Setpoint, On Base status, Heating status, MyBrew setting
+- **Switches** - Baby Formula Mode, Maintain Hold Temp, Kettle Sounds, Always Hold Temp
+- **Numbers** - MyBrew Temperature, Session Keep Warm Duration, Always Hold Duration
+- **Hold time sensors** - Remaining seconds and a formatted minutes:seconds display
+
+The new V1 settings are unavailable if their status fields cannot be recognized. Always Hold Duration is available when Always Hold is enabled. Session Keep Warm Duration affects the current session; Always Hold Duration is the persistent default for future cycles (5–60 minutes). See the [integration README](custom_components/cosori_kettle_ble/README.md#kettle-controls-and-hold-timing) for details.
+
+### Detailed Kettle Controls
+
+For explanations of each kettle setting, including Baby Formula Mode,
+Maintain Hold Temp, Always Hold Temp, MyBrew, and the differences
+between session and persistent hold durations, see the
+[Detailed Kettle Controls Guide](custom_components/cosori_kettle_ble/README.md).
 
 ### Using the Thermostat Card
 
@@ -123,13 +136,13 @@ The thermostat card provides:
 - **Semi-circle temperature slider** (40-100°C / 104-212°F)
 - **Current temperature** display
 - **Mode control** (OFF / HEAT)
-- **Preset modes** (Boil, Green Tea, Oolong, Coffee)
+- **Preset modes** (Boil, Green Tea, Oolong, Coffee, MyBrew)
 - **Action indicator** (IDLE / HEATING)
 
 ### How It Works
 
 - **OFF mode**: Kettle is idle, not heating
-- **HEAT mode**: Kettle will heat to target temperature
+- **HEAT mode**: Generic turn-on resumes the last valid observed heating setting, or Boil (100°C / 212°F) if none is known. It does not restart an already active heating or hold cycle. Restarting or reconnecting Home Assistant does not start heating.
 - **Preset modes**:
   - Boil: 212°F (100°C)
   - Green Tea: 180°F (82°C)

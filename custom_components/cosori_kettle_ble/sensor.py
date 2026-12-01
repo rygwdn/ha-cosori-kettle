@@ -54,6 +54,15 @@ def _get_heating_status(data: dict) -> str:
         return "Off"
 
 
+def _format_remaining_hold_time(data: dict) -> str | None:
+    """Format the reported remaining duration as total minutes and seconds."""
+    seconds = data.get("remaining_hold_time")
+    if type(seconds) is not int or seconds < 0:
+        return None
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
 SENSORS: tuple[CosoriKettleSensorEntityDescription, ...] = (
     CosoriKettleSensorEntityDescription(
         key="temperature",
@@ -93,6 +102,13 @@ SENSORS: tuple[CosoriKettleSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.DURATION,
         native_unit_of_measurement=UnitOfTime.SECONDS,
         value_fn=lambda data: data.get("remaining_hold_time"),
+        suggested_display_precision=0,
+    ),
+    CosoriKettleSensorEntityDescription(
+        key="remaining_hold_time_display",
+        name="Remaining Hold Time Display",
+        icon="mdi:timer-outline",
+        value_fn=_format_remaining_hold_time,
     ),
 )
 

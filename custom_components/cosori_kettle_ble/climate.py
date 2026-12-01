@@ -1,11 +1,10 @@
 """Climate platform for Cosori Kettle BLE."""
 from __future__ import annotations
 
-import logging
+import math
 from typing import Any
 
 from homeassistant.components.climate import (
-    PRESET_NONE,
     ClimateEntity,
     ClimateEntityFeature,
     HVACAction,
@@ -14,6 +13,7 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -26,9 +26,7 @@ from .const import (
     MODE_MY_TEMP,
     MODE_OOLONG,
 )
-from .coordinator import CosoriKettleCoordinator
-
-_LOGGER = logging.getLogger(__name__)
+from .coordinator import MODE_TEMPS, CosoriKettleCoordinator
 
 # Presets for different heating modes
 PRESET_BOIL = "Boil"
@@ -47,13 +45,6 @@ PRESET_TO_KETTLE_MODE = {
 
 KETTLE_MODE_TO_PRESET = {v: k for k, v in PRESET_TO_KETTLE_MODE.items()}
 
-# Temperature for each mode (in Fahrenheit)
-MODE_TEMPS = {
-    MODE_BOIL: 212,
-    MODE_GREEN_TEA: 180,
-    MODE_OOLONG: 195,
-    MODE_COFFEE: 205,
-}
 
 
 async def async_setup_entry(
@@ -111,10 +102,15 @@ class CosoriKettleClimate(CoordinatorEntity[CosoriKettleCoordinator], ClimateEnt
 
     @property
     def target_temperature(self) -> float | None:
-        """Return the target temperature."""
-        if self.coordinator.data:
+        """Return the active or remembered target temperature."""
+        if (
+            self.coordinator.data
+            and self.coordinator.data.get("heating")
+        ):
             return self.coordinator.data.get("setpoint")
-        return None
+
+        mode, temp = self.coordinator.last_heating_setting
+        return MODE_TEMPS.get(mode, temp)
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -131,13 +127,16 @@ class CosoriKettleClimate(CoordinatorEntity[CosoriKettleCoordinator], ClimateEnt
 
     @property
     def preset_mode(self) -> str | None:
-        """Return current preset mode."""
-        if not self.coordinator.data:
-            return None
+        """Return the active or remembered preset."""
+        if (
+            self.coordinator.data
+            and self.coordinator.data.get("heating")
+        ):
+            mode = self.coordinator.data.get("mode")
+        else:
+            mode, _ = self.coordinator.last_heating_setting
 
-        # Map the kettle mode to preset
-        kettle_mode = self.coordinator.data.get("mode")
-        return KETTLE_MODE_TO_PRESET.get(kettle_mode, PRESET_MY_TEMP)
+        return KETTLE_MODE_TO_PRESET.get(mode, PRESET_MY_TEMP)
 
     @property
     def hvac_action(self) -> HVACAction:
@@ -158,6 +157,12 @@ class CosoriKettleClimate(CoordinatorEntity[CosoriKettleCoordinator], ClimateEnt
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
             return
 
+        if (
+            type(temperature) not in (int, float)
+            or not math.isfinite(temperature)
+            or not MIN_TEMP_F <= temperature <= MAX_TEMP_F
+        ):
+            raise HomeAssistantError("Kettle target temperature must be 104–212°F (40–100°C)")
         temp_f = int(temperature)
 
         # Find the closest mode temperature within 2 degrees F (approximately 1 degree C)
@@ -168,17 +173,18 @@ class CosoriKettleClimate(CoordinatorEntity[CosoriKettleCoordinator], ClimateEnt
                 temp_f = preset_temp  # Use the exact preset temperature
                 break
 
-        await self.coordinator.async_set_mode(mode, temp_f, 0)
+        await self.coordinator.async_set_mode(mode, temp_f)
         await self.coordinator.async_request_refresh()
 
-    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+    async def async_set_hvac_mode(
+        self, hvac_mode: HVACMode
+    ) -> None:
         """Set HVAC mode."""
         if hvac_mode == HVACMode.OFF:
             await self.coordinator.async_stop_heating()
+
         elif hvac_mode == HVACMode.HEAT:
-            # Start heating using the current preset mode or My Temp as default
-            preset = self.preset_mode or PRESET_MY_TEMP
-            await self.async_set_preset_mode(preset)
+            await self.coordinator.async_start_heating()
 
         await self.coordinator.async_request_refresh()
 
@@ -194,10 +200,14 @@ class CosoriKettleClimate(CoordinatorEntity[CosoriKettleCoordinator], ClimateEnt
         if kettle_mode in MODE_TEMPS:
             temp_f = MODE_TEMPS[kettle_mode]
         else:
-            # MY_TEMP mode - use current my_temp or default
-            temp_f = self.coordinator.data.get("my_temp", 212) if self.coordinator.data else 212
+            # Never substitute boiling for an unknown MyBrew target.
+            temp_f = (self.coordinator.data or {}).get("my_temp")
+            if type(temp_f) is not int or not MIN_TEMP_F <= temp_f <= MAX_TEMP_F:
+                raise HomeAssistantError(
+                    "MyBrew temperature is unavailable. Set MyBrew Temperature first."
+                )
 
-        await self.coordinator.async_set_mode(kettle_mode, temp_f, 0)
+        await self.coordinator.async_set_mode(kettle_mode, temp_f)
         await self.coordinator.async_request_refresh()
 
     async def async_turn_on(self) -> None:

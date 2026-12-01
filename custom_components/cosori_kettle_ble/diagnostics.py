@@ -6,11 +6,12 @@ from typing import Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_ADDRESS
 
-from .const import CONF_REGISTRATION_KEY
+from .const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY
 from .coordinator import CosoriKettleCoordinator
 
-_TO_REDACT = {CONF_REGISTRATION_KEY}
+_TO_REDACT = {CONF_REGISTRATION_KEY, CONF_DEVICE_ID, CONF_ADDRESS}
 
 
 async def async_get_config_entry_diagnostics(
@@ -22,7 +23,7 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry": async_redact_data(dict(entry.data), _TO_REDACT),
         "device": {
-            "address": coordinator._ble_device.address,
+            "address": "**REDACTED**",
             "protocol_version": coordinator.protocol_version,
             "hardware_version": coordinator.hardware_version,
             "software_version": coordinator.software_version,

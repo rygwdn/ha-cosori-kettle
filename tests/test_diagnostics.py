@@ -42,7 +42,7 @@ async def test_diagnostics_redacts_registration_key(mock_entry):
 async def test_diagnostics_includes_device_info(mock_entry):
     hass = MagicMock()
     result = await async_get_config_entry_diagnostics(hass, mock_entry)
-    assert result["device"]["address"] == "AA:BB:CC:DD:EE:FF"
+    assert result["device"]["address"] == "**REDACTED**"
     assert result["device"]["protocol_version"] == 1
     assert result["device"]["connected"] is True
 
